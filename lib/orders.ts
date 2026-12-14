@@ -11,7 +11,7 @@ import {
 } from "@/db/schema";
 import { decryptSecret, encryptSecret, randomToken, safeSecretEqual, sha256 } from "@/lib/crypto";
 import { escapeEmailHtml, sendTransactionalEmail } from "@/lib/email";
-import { checkPaymentStatus, createPayment, normalizeProviderStatus, paymentExpiryMilliseconds } from "@/lib/payment-provider";
+import { checkPaymentStatus, createPayment, normalizeProviderStatus, paymentExpiryMilliseconds, pulseAmount, pulseEnvironment, pulseStatus } from "@/lib/payment-provider";
 
 type CheckoutInput = { checkoutKey: string; browserKey: string; variantId: string; buyerName: string; buyerWhatsapp: string; buyerEmail?: string; origin: string };
 type DeliveryEntry = { label: string; value: string; kind: "url" | "code" };
@@ -289,19 +289,47 @@ export async function findCheckoutByKey(checkoutKey: string) {
   return order ? { id: order.id, publicToken: order.publicToken, orderNumber: order.orderNumber } : null;
 }
 
-export async function markPaymentFromCallback(payload: Record<string, unknown>) {
+export class PulseStatusUnavailableError extends Error {
+  constructor(cause?: unknown) {
+    super("KlikQRIS Pulse has not confirmed the callback status.", { cause });
+  }
+}
+
+export async function markPaymentFromCallback(payload: Record<string, unknown>, source: "webhook" | "status" = "webhook") {
   if (!db) throw new Error("Store database is not configured.");
   const providerOrderId = String(payload.order_id ?? payload.orderId ?? payload.reference ?? "");
   const callbackSignature = String(payload.signature ?? payload.callback_signature ?? "");
   if (!providerOrderId) throw new Error("Missing payment order reference.");
   const payment = await db.query.payments.findFirst({ where: eq(payments.providerOrderId, providerOrderId) });
-  if (!payment) throw new Error("Unknown payment reference.");
-  if (payment.provider === "klikqris" && (!payment.signature || !safeSecretEqual(callbackSignature, payment.signature))) throw new Error("Invalid payment callback signature.");
+  if (!payment || payment.provider === "mock") throw new Error("Unknown KlikQRIS payment reference.");
+  if (!payment.signature || !safeSecretEqual(callbackSignature, payment.signature)) throw new Error("Invalid payment callback signature.");
   const configuredMerchant = process.env.KLIKQRIS_MERCHANT_ID?.trim();
   const callbackMerchant = String(payload.id_merchant ?? payload.merchant_id ?? "").trim();
   if (configuredMerchant && callbackMerchant && !safeSecretEqual(configuredMerchant, callbackMerchant)) throw new Error("Invalid payment merchant.");
 
-  const status = normalizeProviderStatus(payload);
+  const pulse = pulseEnvironment(payment.provider);
+  const status = pulse ? pulseStatus(payload.status) : normalizeProviderStatus(payload);
+  if (pulse) {
+    if (payload.order_id !== payment.providerOrderId) throw new Error("Invalid Pulse payment order reference.");
+    if (pulseAmount(payload.amount) !== payment.requestedAmount || pulseAmount(payload.total_amount) !== payment.totalAmount) {
+      throw new Error("Invalid Pulse payment amount.");
+    }
+    if (payment.status === "PAID") return { paid: status === "PAID", orderId: payment.orderId, duplicate: true };
+
+    // Pulse signs the merchant, order and total, leaving status outside the signature.
+    if (source === "webhook" && status !== "PENDING") {
+      try {
+        const current = await checkPaymentStatus(payment.providerOrderId, payment.provider);
+        if (current.status !== status || pulseAmount(current.amount) !== payment.requestedAmount
+          || pulseAmount(current.total_amount) !== payment.totalAmount) {
+          throw new Error("Pulse status or amount has not been confirmed.");
+        }
+      } catch (error) {
+        throw new PulseStatusUnavailableError(error);
+      }
+    }
+  }
+
   const eventHash = await sha256(`${payment.provider}:${providerOrderId}:${status}:${stablePayload(payload)}`);
   const existingEvent = await db.query.webhookEvents.findFirst({ where: eq(webhookEvents.eventHash, eventHash) });
   if (existingEvent?.processedAt) return { paid: payment.status === "PAID", orderId: payment.orderId, duplicate: true };
@@ -314,6 +342,7 @@ export async function markPaymentFromCallback(payload: Record<string, unknown>) 
     }
     if (status === "PAID" && receivedAmount !== null && receivedAmount !== payment.totalAmount) {
       const mismatchApplied = await db.transaction(async (tx) => {
+        await tx.execute(sql`select id from orders where id = ${payment.orderId}::uuid for update`);
         const [updated] = await tx.update(payments).set({ providerStatus: "AMOUNT_MISMATCH", status: "AMOUNT_MISMATCH", rawResponse: { ...(payment.rawResponse as object), callback: payload }, updatedAt: new Date() }).where(and(eq(payments.id, payment.id), eq(payments.status, "PENDING"))).returning({ id: payments.id });
         if (updated) await tx.update(orders).set({ status: "MANUAL_REVIEW", updatedAt: new Date() }).where(and(eq(orders.id, payment.orderId), eq(orders.status, "AWAITING_PAYMENT")));
         await tx.update(webhookEvents).set({ processedAt: new Date() }).where(eq(webhookEvents.eventHash, eventHash));
@@ -331,6 +360,7 @@ export async function markPaymentFromCallback(payload: Record<string, unknown>) 
     } else {
       await db.transaction(async (tx) => {
         const nextPayment = status === "EXPIRED" ? "EXPIRED" : status === "FAILED" ? "FAILED" : "PENDING";
+        await tx.execute(sql`select id from orders where id = ${payment.orderId}::uuid for update`);
         const [updated] = await tx.update(payments).set({ providerStatus: nextPayment, status: nextPayment, rawResponse: { ...(payment.rawResponse as object), callback: payload }, updatedAt: new Date() }).where(and(eq(payments.id, payment.id), eq(payments.status, "PENDING"))).returning({ id: payments.id });
         if (updated && ["EXPIRED", "FAILED"].includes(nextPayment)) {
           await tx.update(orders).set({ status: nextPayment === "EXPIRED" ? "EXPIRED" : "CANCELLED", updatedAt: new Date() }).where(and(eq(orders.id, payment.orderId), eq(orders.status, "AWAITING_PAYMENT")));
@@ -352,14 +382,22 @@ export async function reconcilePendingOrderPayment(publicToken: string) {
   const order = await db.query.orders.findFirst({ where: eq(orders.publicToken, publicToken) });
   if (!order) return null;
   const payment = await db.query.payments.findFirst({ where: eq(payments.orderId, order.id) });
-  if (!payment || payment.provider !== "klikqris" || payment.status !== "PENDING") return null;
+  if (!payment || payment.status !== "PENDING") return null;
+  const pulse = pulseEnvironment(payment.provider);
+  if (pulse ? process.env.KLIKQRIS_ENV !== pulse : payment.provider !== "klikqris" || process.env.KLIKQRIS_MODE === "PULSE") return null;
 
   // Customer pages poll every five seconds. Limit provider reconciliation to
   // one request per 30 seconds; the webhook remains the primary signal.
-  if (Date.now() - payment.updatedAt.getTime() < 30_000) return null;
+  const now = new Date();
+  const cutoff = new Date(now.getTime() - 30_000);
+  if (payment.updatedAt >= cutoff) return null;
+  const [claimed] = await db.update(payments).set({ updatedAt: now }).where(and(
+    eq(payments.id, payment.id), eq(payments.status, "PENDING"), lt(payments.updatedAt, cutoff),
+  )).returning({ id: payments.id });
+  if (!claimed) return null;
   try {
-    const providerData = await checkPaymentStatus(payment.providerOrderId);
-    return await markPaymentFromCallback(providerData);
+    const providerData = await checkPaymentStatus(payment.providerOrderId, payment.provider);
+    return await markPaymentFromCallback(providerData, "status");
   } catch (error) {
     console.error("KlikQRIS status reconciliation failed", error);
     return null;
@@ -374,12 +412,14 @@ export async function fulfillPaidOrder(orderId: string, paymentId?: string, rawP
     if (!order) throw new Error("Order not found.");
     if (paymentId) {
       const currentPayment = await tx.query.payments.findFirst({ where: eq(payments.id, paymentId) });
-      await tx.update(payments).set({
-        status: "PAID",
-        providerStatus: "PAID",
-        rawResponse: { ...((currentPayment?.rawResponse as object) || {}), callback: rawPayload || {} },
-        updatedAt: new Date(),
-      }).where(eq(payments.id, paymentId));
+      if (currentPayment && currentPayment.status !== "PAID") {
+        await tx.update(payments).set({
+          status: "PAID",
+          providerStatus: "PAID",
+          rawResponse: { ...asSnapshot(currentPayment.rawResponse), callback: rawPayload || {} },
+          updatedAt: new Date(),
+        }).where(eq(payments.id, paymentId));
+      }
     }
     if (["PAID", "FULFILLED", "FULFILLING", "MANUAL_REVIEW"].includes(order.status)) return { transitioned: false, status: order.status };
     // A valid late callback can arrive after the QR was marked expired or a
@@ -430,7 +470,7 @@ export async function markMockPayment(publicToken: string) {
   const order = await db.query.orders.findFirst({ where: eq(orders.publicToken, publicToken) });
   if (!order) throw new Error("Order not found.");
   const payment = await db.query.payments.findFirst({ where: eq(payments.orderId, order.id) });
-  if (!payment) throw new Error("Payment not found.");
+  if (!payment || payment.provider !== "mock") throw new Error("Mock payment not found.");
   await fulfillPaidOrder(order.id, payment.id, { status: "PAID", order_id: payment.providerOrderId, signature: payment.signature });
   return { orderId: order.id };
 }

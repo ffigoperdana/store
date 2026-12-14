@@ -70,6 +70,18 @@ test("health endpoint is uncached and healthy", async () => {
   assert.equal(body.service, "fg-store");
 });
 
+test("KlikQRIS webhook returns HTTP 400 for malformed JSON or a non-object payload", async () => {
+  for (const payload of ["{", "null", "[]"]) {
+    const response = await fetch(`${baseUrl}/api/webhooks/klikqris`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: payload,
+    });
+    assert.equal(response.status, 400);
+    assert.deepEqual(await response.json(), { received: false });
+  }
+});
+
 for (const [route, expectedText] of [
   ["/", "Semua layanan digital"],
   ["/redeem-gpt", "Ikuti 16 langkah"],
