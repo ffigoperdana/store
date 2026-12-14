@@ -543,7 +543,14 @@ export async function getOrderForCustomer(publicToken: string, browserKey?: stri
       canCancel: isOwnerBrowser && order.status === "AWAITING_PAYMENT" && payment?.status === "PENDING" && order.expiresAt > new Date() && cancellationsRemaining > 0,
       cancellationsRemaining,
     },
-    payment: payment ? { status: payment.status, provider: payment.provider, qrImage: payment.qrImage, qrUrl: payment.qrUrl, totalAmount: payment.totalAmount } : null,
+    payment: payment ? {
+      status: payment.status,
+      provider: payment.provider,
+      qrImage: payment.qrImage,
+      qrUrl: payment.qrUrl,
+      totalAmount: payment.totalAmount,
+      sandboxOrderId: pulseEnvironment(payment.provider) === "sandbox" ? payment.providerOrderId : null,
+    } : null,
     items: items.map((row) => ({ productName: row.item.productName, variantName: row.item.variantName, fulfillmentMode: row.item.fulfillmentMode, price: row.item.price })),
     delivery: delivered,
   };

@@ -7,7 +7,7 @@ import { getBrowserCheckoutKey } from "@/lib/browser-checkout";
 
 type OrderData = {
   order: { number: string; status: string; buyerEmail: string | null; totalAmount: number; expiresAt: string; whatsappUrl: string | null; emailDeliveryStatus: string; canCancel: boolean; cancellationsRemaining: number };
-  payment: { status: string; provider: string; qrImage: string | null; qrUrl: string | null; totalAmount: number } | null;
+  payment: { status: string; provider: string; qrImage: string | null; qrUrl: string | null; totalAmount: number; sandboxOrderId: string | null } | null;
   items: Array<{ productName: string; variantName: string; fulfillmentMode: string }>;
   delivery: Array<{ label: string; value: string; kind: "url" | "code" }>;
 };
@@ -31,6 +31,7 @@ export function OrderPayment({ token }: { token: string }) {
   const [now, setNow] = useState(() => Date.now());
   const [returnSeconds, setReturnSeconds] = useState(30);
   const [cancelBusy, setCancelBusy] = useState(false);
+  const [sandboxCopyStatus, setSandboxCopyStatus] = useState<"idle" | "copied" | "failed">("idle");
   const load = useCallback(async () => {
     const browserKey = getBrowserCheckoutKey();
     const response = await fetch(`/api/orders/${token}?browserKey=${encodeURIComponent(browserKey)}`, { cache: "no-store" });
@@ -67,6 +68,7 @@ export function OrderPayment({ token }: { token: string }) {
   const secondsRemaining = Math.max(0, Math.ceil((expiresAt - now) / 1000));
   const timedOut = !paid && secondsRemaining === 0;
   const terminalFailure = timedOut || ["EXPIRED", "FAILED", "AMOUNT_MISMATCH"].includes(paymentStatus || "");
+  const sandboxOrderId = data.payment?.sandboxOrderId;
   const manual = data.items.some((item) => item.fulfillmentMode === "MANUAL_WHATSAPP");
   const automatic = data.items.some((item) => item.fulfillmentMode !== "MANUAL_WHATSAPP");
   const pendingNote = automatic && !manual
@@ -77,6 +79,15 @@ export function OrderPayment({ token }: { token: string }) {
 
   async function mockPay() {
     setBusy(true); await fetch(`/api/dev/orders/${token}/pay`, { method: "POST" }); await load(); setBusy(false);
+  }
+
+  async function copySandboxOrderId(orderId: string) {
+    try {
+      await navigator.clipboard.writeText(orderId);
+      setSandboxCopyStatus("copied");
+    } catch {
+      setSandboxCopyStatus("failed");
+    }
   }
 
   async function cancelPayment() {
@@ -98,6 +109,17 @@ export function OrderPayment({ token }: { token: string }) {
     <h1>{paid ? "Pembayaran terverifikasi" : terminalFailure ? "Pembayaran belum dapat diproses" : "Selesaikan pembayaran"}</h1>
     <p>{data.items.map((item) => `${item.productName} — ${item.variantName}`).join(", ")}</p>
     <div className="payment-total"><span>Total tagihan</span><strong>Rp{(data.payment?.totalAmount || data.order.totalAmount).toLocaleString("id-ID")}</strong></div>
+
+    {sandboxOrderId && <div className="delivery-value">
+      <span>ID transaksi Sandbox</span>
+      <code>{sandboxOrderId}</code>
+      <button type="button" onClick={() => void copySandboxOrderId(sandboxOrderId)}>
+        {sandboxCopyStatus === "copied" ? "ID tersalin" : "Salin ID"}
+      </button>
+      <span role="status">{sandboxCopyStatus === "failed"
+        ? "Clipboard tidak tersedia. Blok dan salin ID secara manual."
+        : "Tempel ID di menu Simulasi Pembayaran KlikQRIS Sandbox."}</span>
+    </div>}
 
     {!paid && !terminalFailure && <>
       <div className="payment-countdown" aria-live="polite"><span>Tagihan aktif</span><strong key={secondsRemaining}>{remainingLabel(secondsRemaining)}</strong><small>Bayar sebelum waktu habis. Status diperbarui otomatis setelah callback gateway diterima.</small></div>
